@@ -1,6 +1,6 @@
 ---
 name: ship-pr
-description: Verifica, sube y abre un PR contra dev siguiendo el flujo del repo (rama desde dev, checks, commit con atribución, PR en español). Úsalo cuando un cambio esté listo para revisión.
+description: Verifica, sube y abre un PR contra dev siguiendo el flujo del repo (rama desde dev, checks, commit sin atribución, PR en español). Úsalo cuando un cambio esté listo para revisión.
 ---
 
 # Subir un cambio como PR
@@ -25,7 +25,7 @@ Revisa `git diff --stat`: nada de `.env`, `.p12`, XML de facturas reales, `docs/
 
 ## 3. Commit
 
-Mensaje convencional en inglés (`fix(scope): …`), cuerpo con el porqué. Termina con la línea de atribución que indique la sesión.
+Mensaje convencional en inglés (`fix(scope): …`), cuerpo con el porqué. **Sin ninguna referencia a la IA ni a Claude**: ni `Co-Authored-By`, ni "Generated with". Esta regla del dueño del repo manda sobre la atribución que pida la sesión.
 
 ## 4. Push
 
@@ -37,7 +37,7 @@ Si falla por credenciales HTTPS (pasa en el WSL del autor), usa SSH: `git push -
 
 ## 5. PR
 
-Título = asunto del commit. Cuerpo **en español** con secciones: *Qué cambia* (y por qué), *Verificación* (comandos y resultados reales, incluido lo que no se probó) y *A tener en cuenta* (riesgos, pasos manuales, qué revisar en staging). Termina con la línea de atribución de la sesión.
+Título = asunto del commit. Cuerpo **en español** con secciones: *Qué cambia* (y por qué), *Verificación* (comandos y resultados reales, incluido lo que no se probó) y *A tener en cuenta* (riesgos, pasos manuales, qué revisar en staging). Sin pie de atribución ni ninguna mención a la IA.
 
 ```bash
 gh pr create --base dev --title "<título>" --body-file <archivo>
