@@ -6,7 +6,6 @@ import {
   Logger,
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
-import { RegisterDto } from '../dto/register.dto';
 import { RegisterCompanyDto } from '../dto/register-company.dto';
 import { LoginDto } from '../dto/login.dto';
 import { ForgotPasswordDto, ResetPasswordDto } from '../dto/password-reset.dto';
@@ -15,7 +14,6 @@ import { createHash, randomBytes } from 'crypto';
 import { PrismaService } from '@/shared/database/prisma.service';
 import { EmailService } from '@/shared/email/email.service';
 import { maskEmail } from '@/shared/observability/redact';
-import { PlanUsageService } from '@/modules/plans/application/plan-usage.service';
 
 const PASSWORD_RESET_TTL_MINUTES = 60;
 // Evita que alguien llene de correos la bandeja de otra persona.
@@ -35,7 +33,6 @@ export class AuthService {
     private prisma: PrismaService,
     private jwtService: JwtService,
     private emailService: EmailService,
-    private planUsage?: PlanUsageService,
   ) {}
 
   async register(dto: RegisterCompanyDto) {
@@ -175,57 +172,6 @@ export class AuthService {
   }
 
   /** Crea un usuario en la empresa del administrador que lo pide. */
-  async registerUser(dto: RegisterDto, adminUserId: string) {
-    const admin = await this.prisma.user.findUnique({
-      where: { id: adminUserId },
-      select: { companyId: true },
-    });
-
-    if (!admin) {
-      throw new UnauthorizedException('Usuario no encontrado');
-    }
-
-    // El plan limita cuántos usuarios activos puede tener la empresa.
-    await this.planUsage?.assertCanAddUser(admin.companyId);
-
-    // Verificar si el usuario ya existe
-    const existingUser = await this.prisma.user.findUnique({
-      where: { email: dto.email },
-    });
-
-    if (existingUser) {
-      throw new ConflictException('El email ya está registrado');
-    }
-
-    // Encriptar contraseña
-    const hashedPassword = await bcrypt.hash(dto.password, 10);
-
-    // Crear usuario
-    const user = await this.prisma.user.create({
-      data: {
-        email: dto.email,
-        password: hashedPassword,
-        firstName: dto.firstName,
-        lastName: dto.lastName,
-        companyId: admin.companyId,
-      },
-    });
-
-    // Generar token
-    const token = this.generateToken(user.id);
-
-    return {
-      message: 'Usuario registrado exitosamente',
-      user: {
-        id: user.id,
-        email: user.email,
-        firstName: user.firstName,
-        lastName: user.lastName,
-      },
-      access_token: token,
-    };
-  }
-
   async login(dto: LoginDto) {
     // Buscar usuario
     const user = await this.prisma.user.findUnique({
