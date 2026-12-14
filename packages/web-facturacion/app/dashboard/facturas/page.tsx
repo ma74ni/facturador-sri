@@ -79,6 +79,14 @@ type InvoiceSort = 'recent' | 'oldest' | 'amountDesc' | 'amountAsc';
 // Los que acepta POST /invoices/:id/cancel: nunca llegaron a autorizarse.
 const CANCELLABLE_STATUSES: Invoice['status'][] = ['DRAFT', 'PENDING', 'ERROR', 'REJECTED'];
 
+// Con error también: se reenvía la misma factura y, si el SRI ya la tenía, solo se consulta.
+const SENDABLE_STATUSES: Invoice['status'][] = ['PENDING', 'SENT', 'ERROR'];
+
+/** Número completo (002-020-000000153), como sale en el comprobante. */
+function invoiceNumber(invoice: Invoice): string {
+  return `${invoice.establishmentCode}-${invoice.emissionPointCode}-${invoice.sequential}`;
+}
+
 // Resultado de "Enviar al SRI". SENT = recibida sin respuesta: se vuelve a consultar con el mismo botón.
 function sriResultToast(result: Awaited<ReturnType<typeof invoicesApi.sendToSri>>) {
   const detail = result.errors?.join(' ') || result.message;
@@ -318,9 +326,9 @@ export default function FacturasPage() {
 
   const filteredFacturas = facturas
     .filter((factura) => {
-      const searchLower = searchTerm.toLowerCase();
+      const searchLower = searchTerm.trim().toLowerCase();
       const matchesSearch =
-        factura.sequential.toLowerCase().includes(searchLower) ||
+        invoiceNumber(factura).includes(searchLower) ||
         factura.customerName.toLowerCase().includes(searchLower) ||
         factura.customerIdentification.includes(searchLower);
 
@@ -363,8 +371,8 @@ export default function FacturasPage() {
    * Compartidas entre la card mobile y la tabla.
    */
   const renderActions = (factura: Invoice) => {
-    const numero = `${factura.establishmentCode}-${factura.emissionPointCode}-${factura.sequential}`;
-    const canSend = factura.status === 'PENDING' || factura.status === 'SENT';
+    const numero = invoiceNumber(factura);
+    const canSend = SENDABLE_STATUSES.includes(factura.status);
     const authorized = factura.status === 'AUTHORIZED';
     const showHistory = () => setHistoryFor({ id: factura.id, number: numero });
     const historyIsPrimary = !canSend && !authorized;
@@ -388,7 +396,7 @@ export default function FacturasPage() {
             <Download />
           </IconButton>
         )}
-        {/* Rechazada, con error o en borrador: lo primero es saber qué pasó. */}
+        {/* Rechazada o en borrador: lo primero es saber qué pasó. */}
         {historyIsPrimary && (
           <IconButton label="Ver historial" onClick={showHistory}>
             <History />

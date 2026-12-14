@@ -8,10 +8,12 @@ import {
   Query,
   UseGuards,
   Res,
+  Headers,
+  BadRequestException,
   NotFoundException,
 } from '@nestjs/common';
 import { Response } from 'express';
-import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse, ApiBody } from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiBearerAuth, ApiResponse, ApiBody, ApiHeader } from '@nestjs/swagger';
 import { InvoicesService } from '../../application/services/invoices.service';
 import { CreateInvoiceDto } from '../../application/dto/create-invoice.dto';
 import { BatchProcessDto } from '../../application/dto/batch-process.dto';
@@ -37,9 +39,22 @@ export class InvoicesController {
 
   @Post()
   @ApiOperation({ summary: 'Crear nueva factura' })
-  async create(@Body() dto: CreateInvoiceDto, @CurrentUser() user: AuthenticatedUser) {
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    required: false,
+    description: 'Identificador de la venta. Repetir el pedido con la misma clave devuelve la factura ya creada.',
+  })
+  async create(
+    @Body() dto: CreateInvoiceDto,
+    @CurrentUser() user: AuthenticatedUser,
+    @Headers('idempotency-key') idempotencyKey?: string,
+  ) {
     const { companyId, userId } = user;
-    return this.invoicesService.create(dto, companyId, userId);
+    const key = idempotencyKey?.trim() || undefined;
+    if (key && key.length > 100) {
+      throw new BadRequestException('Idempotency-Key admite hasta 100 caracteres');
+    }
+    return this.invoicesService.create(dto, companyId, userId, key);
   }
 
   @Get()
