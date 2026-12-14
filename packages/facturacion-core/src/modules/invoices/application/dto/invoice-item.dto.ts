@@ -1,13 +1,22 @@
-import { IsIn, IsString, IsNotEmpty, IsNumber, IsOptional, Min } from 'class-validator';
+import { IsIn, IsString, IsNotEmpty, IsNumber, IsOptional, MaxLength, Min } from 'class-validator';
 import { ApiProperty } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 
 import { ACTIVE_IVA_CODES } from '../../../tax-codes/domain/iva-rate.catalog';
+import {
+  PRODUCT_CODE_LENGTH_MESSAGE,
+  PRODUCT_CODE_MAX_LENGTH,
+} from '../../../products/domain/product-code';
 
 export class InvoiceItemDto {
-  @ApiProperty({ example: 'PROD-001', description: 'Código del producto' })
+  @ApiProperty({
+    example: 'PROD-001',
+    description: 'Código del producto',
+    maxLength: PRODUCT_CODE_MAX_LENGTH,
+  })
   @IsString()
   @IsNotEmpty()
+  @MaxLength(PRODUCT_CODE_MAX_LENGTH, { message: PRODUCT_CODE_LENGTH_MESSAGE })
   mainCode: string;
 
   @ApiProperty({ example: 'Laptop Dell Inspiron 15' })
@@ -21,7 +30,7 @@ export class InvoiceItemDto {
   @Min(0.000001)
   quantity: number;
 
-  @ApiProperty({ example: 850.50, description: 'Precio unitario' })
+  @ApiProperty({ example: 850.5, description: 'Precio unitario' })
   @Type(() => Number)
   @IsNumber()
   @Min(0)

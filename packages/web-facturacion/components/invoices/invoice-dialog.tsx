@@ -46,7 +46,7 @@ import { PAYMENT_METHODS } from '@/lib/sri-catalogs';
 
 import { Customer, CreateCustomerDto } from '@/lib/api/customers';
 
-import { Product, CreateProductDto } from '@/lib/api/products';
+import { Product, CreateProductDto, PRODUCT_CODE_MAX_LENGTH } from '@/lib/api/products';
 
 import { Establishment } from '@/lib/api/establishments';
 
@@ -211,6 +211,15 @@ export function InvoiceDialog({
    * La cantidad y el descuento se editan en la misma tabla.
    */
   const addProduct = (product: Product) => {
+    // El SRI rechazaría la factura entera: mejor avisar antes de agregarlo.
+    if (product.mainCode.length > PRODUCT_CODE_MAX_LENGTH) {
+      setSelectedProduct('');
+      setErrors((current) => ({
+        ...current,
+        items: `El código de "${product.name}" tiene más de ${PRODUCT_CODE_MAX_LENGTH} caracteres, el máximo que acepta el SRI. Acórtalo en Productos para poder facturarlo.`,
+      }));
+      return;
+    }
     const existing = items.findIndex((item) => item.productId === product.id);
     if (existing >= 0) {
       updateItem(existing, { quantity: items[existing].quantity + 1 });

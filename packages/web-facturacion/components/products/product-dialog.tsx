@@ -32,7 +32,7 @@ import {
 
 import { Textarea } from '@/components/ui/textarea';
 
-import { Product, CreateProductDto } from '@/lib/api/products';
+import { Product, CreateProductDto, PRODUCT_CODE_MAX_LENGTH } from '@/lib/api/products';
 
 import { useTaxCodes, getTaxLabel } from '@/lib/hooks/use-tax-codes';
 
@@ -100,6 +100,8 @@ export function ProductDialog({ open, onOpenChange, onSave, product }: ProductDi
     // Validar código principal
     if (!formData.mainCode?.trim()) {
       newErrors.mainCode = 'El código principal es requerido';
+    } else if (formData.mainCode.length > PRODUCT_CODE_MAX_LENGTH) {
+      newErrors.mainCode = `El SRI acepta códigos de hasta ${PRODUCT_CODE_MAX_LENGTH} caracteres y este tiene ${formData.mainCode.length}. Usa uno más corto.`;
     }
 
     // Validar nombre
@@ -161,7 +163,12 @@ export function ProductDialog({ open, onOpenChange, onSave, product }: ProductDi
           <DialogBody className="space-y-4 max-w-2xl w-full mx-auto pr-1">
             <div className="grid gap-4 md:grid-cols-2">
               {/* Código Principal */}
-              <FormField label="Código Principal *" htmlFor="mainCode" error={errors.mainCode}>
+              <FormField
+                label="Código Principal *"
+                htmlFor="mainCode"
+                error={errors.mainCode}
+                hint={`Hasta ${PRODUCT_CODE_MAX_LENGTH} caracteres`}
+              >
                 <Input
                   id="mainCode"
                   value={formData.mainCode}
