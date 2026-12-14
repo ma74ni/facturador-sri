@@ -93,6 +93,54 @@ describe('InvoicesService.create · secuencial', () => {
     items: [{ mainCode: 'P1', description: 'Producto', quantity: 1, unitPrice: 10 }],
   };
 
+  describe('con Idempotency-Key', () => {
+    const existing = (overrides = {}) => ({
+      id: 'inv_previa',
+      sequential: '000000006',
+      establishmentCode: '001',
+      emissionPointCode: '002',
+      sriStatus: 'PENDING',
+      xmlSignedPath: 'xml/firmado',
+      createdAt: new Date(),
+      ...overrides,
+    });
+
+    it('devuelve la factura ya creada sin gastar otro secuencial', async () => {
+      const { service, prisma, sequence } = setup({ nextSequence: 7 });
+      prisma.invoice.findFirst = jest.fn().mockResolvedValue(existing());
+
+      const result = await service.create(dto, companyId, 'user_1', 'pedido-1');
+
+      expect(result).toMatchObject({ signatureStatus: 'firmado', invoice: { id: 'inv_previa' } });
+      expect(prisma.invoice.create).not.toHaveBeenCalled();
+      expect(sequence()).toBe(7);
+      expect(prisma.invoice.findFirst.mock.calls[0][0].where).toEqual({
+        companyId,
+        sriStatus: { not: 'CANCELLED' },
+        metadata: { path: ['idempotencyKey'], equals: 'pedido-1' },
+      });
+    });
+
+    it('guarda la clave al crear la primera', async () => {
+      const { service, prisma } = setup();
+      prisma.invoice.findFirst = jest.fn().mockResolvedValue(null);
+
+      await service.create(dto, companyId, 'user_1', 'pedido-1');
+
+      expect(prisma.invoice.create.mock.calls[0][0].data.metadata).toEqual({ idempotencyKey: 'pedido-1' });
+    });
+
+    it('pide esperar si la primera todavía se está firmando', async () => {
+      const { service, prisma } = setup();
+      prisma.invoice.findFirst = jest
+        .fn()
+        .mockResolvedValue(existing({ sriStatus: 'DRAFT', xmlSignedPath: null }));
+
+      await expect(service.create(dto, companyId, 'user_1', 'pedido-1')).rejects.toThrow('se está creando');
+      expect(prisma.invoice.create).not.toHaveBeenCalled();
+    });
+  });
+
   it('numera con el valor reservado por increment y genera la clave con él', async () => {
     const { service, prisma, accessKeyService, sequence } = setup({ nextSequence: 7 });
 

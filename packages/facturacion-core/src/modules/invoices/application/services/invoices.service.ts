@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, Logger, InternalServerErrorException } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ConflictException, Logger, InternalServerErrorException } from '@nestjs/common';
 import { PrismaService } from '../../../../shared/database/prisma.service';
 import { CreateInvoiceDto } from '../dto/create-invoice.dto';
 import { AccessKeyService } from '../../domain/services/access-key.service';
@@ -6,6 +6,7 @@ import { XmlGeneratorService } from '../../infrastructure/xml/xml-generator.serv
 import { XmlStorageService } from '../../infrastructure/xml/xml-storage.service';
 import { DigitalSignatureService } from '../../infrastructure/xml/digital-signature.service';
 import { SriWebServiceService } from '../../infrastructure/sri/sri-web-service.service';
+import { classifyAuthorizationState, SRI_HAS_NO_RECORD } from '../../infrastructure/sri/sri-authorization-state';
 import { RideGeneratorService } from '../../infrastructure/pdf/ride-generator.service';
 import {
   documentNumber,
@@ -51,9 +52,14 @@ const INVOICE_EMAIL_INCLUDE = {
   },
 } as const;
 
+/** Más que el límite de la firma (90 s): pasado esto, un borrador sin firmar ya no está en proceso. */
+const SIGNING_WINDOW_MS = 3 * 60 * 1000;
+
 @Injectable()
 export class InvoicesService {
   private readonly logger = new Logger(InvoicesService.name);
+  /** Envíos al SRI en curso, por empresa y factura (ver sendToSri). */
+  private readonly sendsInFlight = new Map<string, ReturnType<InvoicesService['performSendToSri']>>();
 
   constructor(
     private prisma: PrismaService,
@@ -76,7 +82,11 @@ export class InvoicesService {
     await this.documentEvents?.record(companyId, 'INVOICE', invoiceId, event);
   }
 
-  async create(dto: CreateInvoiceDto, companyId: string, userId: string) {
+  /**
+   * Con `idempotencyKey`, repetir el pedido devuelve la factura ya creada en vez
+   * de emitir otra: quien integra puede reintentar si se cortó la respuesta.
+   */
+  async create(dto: CreateInvoiceDto, companyId: string, userId: string, idempotencyKey?: string) {
     // 1. Validar cliente
     const customer = await this.prisma.customer.findFirst({
       where: { id: dto.customerId, companyId },
@@ -132,11 +142,31 @@ export class InvoicesService {
     // 5. Reservar el secuencial y crear la factura en DRAFT en una sola transacción.
     // El increment bloquea la fila del punto de emisión: dos facturas simultáneas
     // reciben números distintos, y si la creación falla el número se libera.
+    let alreadyCreated = false;
     const invoice = await this.prisma.$transaction(async (prisma) => {
       // Plan agotado (pasado el margen): no se emite. Con el bloqueo por empresa, el conteo y la
       // creación de esta factura no se cruzan con otra emisión simultánea de la misma empresa.
       if (this.planUsage) {
         await this.planUsage.lockCompany(prisma, companyId);
+      }
+      // Bajo el mismo bloqueo: dos pedidos simultáneos con la misma clave no crean dos facturas.
+      if (idempotencyKey) {
+        const existing = await prisma.invoice.findFirst({
+          where: {
+            companyId,
+            // Una cancelada no cuenta: se vuelve a crear con los datos corregidos.
+            sriStatus: { not: 'CANCELLED' },
+            metadata: { path: ['idempotencyKey'], equals: idempotencyKey },
+          },
+          include: { items: true, customer: true, establishment: true, emissionPoint: true },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (existing) {
+          alreadyCreated = true;
+          return existing;
+        }
+      }
+      if (this.planUsage) {
         await this.planUsage.assertCanIssueInvoice(companyId, prisma);
       }
       const reserved = await prisma.emissionPoint.update({
@@ -176,6 +206,7 @@ export class InvoicesService {
           companyId,
           createdById: userId,
           sriStatus: 'DRAFT', // 👈 Estado DRAFT hasta que se firme exitosamente
+          ...(idempotencyKey ? { metadata: { idempotencyKey } } : {}),
           items: {
             create: dto.items.map((item, index) => {
               const line = taxes.lines[index];
@@ -206,6 +237,7 @@ export class InvoicesService {
       return newInvoice;
     });
     const { accessKey, sequential } = invoice;
+    if (alreadyCreated) return this.alreadyCreatedResponse(invoice);
 
     // ==================== GENERAR Y FIRMAR XML ====================
     let xmlPath: string | undefined;
@@ -274,6 +306,35 @@ export class InvoicesService {
         formattedNumber: `${establishment.code}-${emissionPoint.code}-${sequential}`,
         xmlPath,
         xmlSignedPath,
+      },
+    };
+  }
+
+  /** Respuesta de `create` cuando la clave de idempotencia ya tenía una factura. */
+  private alreadyCreatedResponse<
+    T extends {
+      createdAt: Date;
+      sriStatus: string;
+      xmlSignedPath: string | null;
+      establishmentCode: string;
+      emissionPointCode: string;
+      sequential: string;
+    },
+  >(invoice: T) {
+    const signed = Boolean(invoice.xmlSignedPath);
+    const age = Date.now() - invoice.createdAt.getTime();
+    if (!signed && invoice.sriStatus === 'DRAFT' && age < SIGNING_WINDOW_MS) {
+      throw new ConflictException('La factura todavía se está creando. Intenta de nuevo en unos minutos.');
+    }
+    const signatureStatus: SignatureStatus = signed ? 'firmado' : 'error_firma';
+    const warning = signatureWarning('La factura', signatureStatus);
+    return {
+      message: 'La factura ya estaba creada',
+      signatureStatus,
+      warnings: warning ? [warning] : [],
+      invoice: {
+        ...invoice,
+        formattedNumber: `${invoice.establishmentCode}-${invoice.emissionPointCode}-${invoice.sequential}`,
       },
     };
   }
@@ -405,7 +466,39 @@ export class InvoicesService {
 
   // ==================== ENVÍO AL SRI ====================
 
+  /**
+   * Un solo envío a la vez por factura: quien repite el pedido mientras el SRI
+   * demora recibe el resultado del que ya está en curso. Dos envíos paralelos
+   * terminaban en desorden y el error del más lento borraba la autorización.
+   */
   async sendToSri(invoiceId: string, companyId: string) {
+    const key = this.sendKey(invoiceId, companyId);
+    const inFlight = this.sendsInFlight.get(key);
+    if (inFlight) return inFlight;
+
+    const send = this.performSendToSri(invoiceId, companyId).finally(() =>
+      this.sendsInFlight.delete(key),
+    );
+    this.sendsInFlight.set(key, send);
+    return send;
+  }
+
+  private sendKey(invoiceId: string, companyId: string): string {
+    return `${companyId}:${invoiceId}`;
+  }
+
+  /** Respuesta de un envío cuando la factura ya estaba autorizada: no se reenvía ni se repite el correo. */
+  private alreadyAuthorized(invoice: { authorizationNumber: string | null; authorizationDate: Date | null }) {
+    return {
+      message: 'La factura ya estaba autorizada por el SRI',
+      status: 'AUTHORIZED',
+      authorizationNumber: invoice.authorizationNumber ?? undefined,
+      authorizationDate: invoice.authorizationDate ?? undefined,
+      emailSent: false,
+    };
+  }
+
+  private async performSendToSri(invoiceId: string, companyId: string) {
   this.logger.log(`🚀 [sendToSri] Iniciando proceso para factura ID: ${invoiceId}`);
 
   // 1. Obtener la factura
@@ -432,6 +525,11 @@ export class InvoicesService {
 
   this.logger.log(`✅ [sendToSri] Factura encontrada. Access Key: ${invoice.accessKey}`);
 
+  if (invoice.sriStatus === 'AUTHORIZED') return this.alreadyAuthorized(invoice);
+  if (invoice.sriStatus === 'CANCELLED') {
+    throw new BadRequestException('La factura está cancelada; no se puede enviar al SRI');
+  }
+
   // 2. Verificar que tenga XML firmado
   if (!invoice.xmlSignedPath) {
     this.logger.error(`❌ [sendToSri] La factura no tiene XML firmado`);
@@ -444,10 +542,13 @@ export class InvoicesService {
 
   // 3. Actualizar estado a "enviando"
   this.logger.log(`📝 [sendToSri] Actualizando estado a SENT...`);
-  await this.prisma.invoice.update({
-    where: { id: invoiceId },
+  const { count: claimed } = await this.prisma.invoice.updateMany({
+    where: { id: invoiceId, sriStatus: invoice.sriStatus },
     data: { sriStatus: 'SENT' },
   });
+  if (claimed === 0) {
+    throw new ConflictException('La factura cambió de estado. Actualiza la lista y revisa antes de enviarla.');
+  }
 
   // 4. Enviar al SRI
   this.logger.log(`📤 [sendToSri] Enviando factura al SRI (ambiente: ${invoice.company.environment})...`);
@@ -470,6 +571,10 @@ export class InvoicesService {
         sriStatus: 'AUTHORIZED',
         authorizationNumber: result.authorizationNumber,
         authorizationDate: result.authorizationDate,
+        // La respuesta del SRI manda sobre lo que haya quedado de un intento anterior.
+        sriErrors: Prisma.DbNull,
+        cancelledAt: null,
+        cancelReason: null,
       },
     });
 
@@ -530,8 +635,9 @@ export class InvoicesService {
   } else {
     // Sin veredicto queda SENT: no se puede cancelar y "Enviar al SRI" vuelve a consultar.
     const status = result.pending ? 'SENT' : result.sent ? 'REJECTED' : 'ERROR';
-    await this.prisma.invoice.update({
-      where: { id: invoiceId },
+    // Solo si sigue en SENT: nunca pisa una autorización ni una cancelación.
+    await this.prisma.invoice.updateMany({
+      where: { id: invoiceId, sriStatus: 'SENT' },
       data: {
         sriStatus: status,
         sriErrors: { errors: result.errors },
@@ -867,6 +973,58 @@ async sendInvoiceByEmail(invoiceId: string, companyId: string, recipientEmail?: 
   // ==================== ELIMINAR FACTURA ====================
 
   /**
+   * Consulta al SRI antes de cancelar. Si ya la autorizó, lo registra y no deja
+   * cancelarla: es un comprobante válido. Sin respuesta del SRI tampoco se cancela.
+   */
+  private async assertSriDoesNotHaveIt(
+    invoice: { id: string; accessKey: string; company: { environment: 'TEST' | 'PRODUCTION' } },
+    companyId: string,
+  ): Promise<void> {
+    let authorization: Awaited<ReturnType<SriWebServiceService['checkAuthorization']>>;
+    try {
+      authorization = await this.sriService.checkAuthorization(
+        invoice.accessKey,
+        invoice.company.environment,
+      );
+    } catch (error: unknown) {
+      this.logger.warn(`⚠️ [cancelInvoice] El SRI no respondió: ${errorMessage(error)}`);
+      throw new ConflictException(
+        'No se pudo confirmar con el SRI si la factura fue autorizada. Intenta cancelarla de nuevo en unos minutos.',
+      );
+    }
+
+    const verdict = classifyAuthorizationState(authorization.estado);
+    if (verdict === 'AUTHORIZED') {
+      await this.prisma.invoice.update({
+        where: { id: invoice.id },
+        data: {
+          sriStatus: 'AUTHORIZED',
+          authorizationNumber: authorization.numeroAutorizacion,
+          authorizationDate: authorization.fechaAutorizacion,
+          sriErrors: Prisma.DbNull,
+        },
+      });
+      await this.recordEvent(
+        companyId,
+        invoice.id,
+        sriResultEvent({
+          sent: true,
+          authorized: true,
+          authorizationNumber: authorization.numeroAutorizacion,
+        }),
+      );
+      throw new ConflictException(
+        'El SRI ya autorizó esta factura, así que no se puede cancelar. Para anularla emite una nota de crédito.',
+      );
+    }
+    if (verdict === 'PENDING' && authorization.estado !== SRI_HAS_NO_RECORD) {
+      throw new ConflictException(
+        'El SRI todavía está procesando esta factura. Espera el resultado antes de cancelarla.',
+      );
+    }
+  }
+
+  /**
    * Cancela una factura (soft delete)
    * Solo se pueden cancelar facturas en estado DRAFT, PENDING, ERROR o REJECTED
    * Las facturas AUTORIZADAS requieren una Nota de Crédito
@@ -882,7 +1040,7 @@ async sendInvoiceByEmail(invoiceId: string, companyId: string, recipientEmail?: 
     const invoice = await this.prisma.invoice.findFirst({
       where: { id: invoiceId, companyId },
       include: {
-        items: true,
+        company: { select: { environment: true } },
       },
     });
 
@@ -913,40 +1071,52 @@ async sendInvoiceByEmail(invoiceId: string, companyId: string, recipientEmail?: 
       );
     }
 
+    if (this.sendsInFlight.has(this.sendKey(invoiceId, companyId))) {
+      throw new ConflictException('La factura se está enviando al SRI. Espera el resultado antes de cancelarla.');
+    }
+
+    // 5. Un envío con error pudo llegar al SRI igual (se cortó la respuesta, no el envío).
+    if (invoice.sriStatus === 'ERROR') {
+      await this.assertSriDoesNotHaveIt(invoice, companyId);
+    }
+
     this.logger.log(`📋 [cancelInvoice] Factura encontrada. Estado actual: ${invoice.sriStatus}`);
 
+    // 6. Actualizar a CANCELLED (soft delete), solo si nadie la cambió mientras tanto
+    const cancellation = {
+      cancelledAt: new Date(),
+      cancelReason: reason || 'Cancelada por usuario',
+    };
+    let cancelled: number;
     try {
-      // 5. Actualizar factura a estado CANCELLED (soft delete)
-      const cancelledInvoice = await this.prisma.invoice.update({
-        where: { id: invoiceId },
-        data: {
-          sriStatus: 'CANCELLED',
-          cancelledAt: new Date(),
-          cancelReason: reason || 'Cancelada por usuario',
-        },
-      });
-
-      this.logger.log(`✅ [cancelInvoice] Factura cancelada exitosamente: ${invoiceId}`);
-      await this.recordEvent(companyId, invoiceId, {
-        type: 'CANCELLED',
-        outcome: 'OK',
-        message: `Cancelada: ${cancelledInvoice.cancelReason}`,
-      });
-
-      return {
-        message: 'Factura cancelada exitosamente',
-        invoice: {
-          id: cancelledInvoice.id,
-          sequential: cancelledInvoice.sequential,
-          formattedNumber: `${cancelledInvoice.establishmentCode}-${cancelledInvoice.emissionPointCode}-${cancelledInvoice.sequential}`,
-          cancelledAt: cancelledInvoice.cancelledAt,
-          cancelReason: cancelledInvoice.cancelReason,
-        },
-      };
+      ({ count: cancelled } = await this.prisma.invoice.updateMany({
+        where: { id: invoiceId, sriStatus: invoice.sriStatus },
+        data: { sriStatus: 'CANCELLED', ...cancellation },
+      }));
     } catch (error) {
       this.logger.error(`❌ [cancelInvoice] Error cancelando factura: ${invoiceId}`, error);
       throw new InternalServerErrorException('Error al cancelar la factura');
     }
+    if (cancelled === 0) {
+      throw new ConflictException('La factura cambió de estado. Actualiza la lista y revisa antes de cancelarla.');
+    }
+
+    this.logger.log(`✅ [cancelInvoice] Factura cancelada exitosamente: ${invoiceId}`);
+    await this.recordEvent(companyId, invoiceId, {
+      type: 'CANCELLED',
+      outcome: 'OK',
+      message: `Cancelada: ${cancellation.cancelReason}`,
+    });
+
+    return {
+      message: 'Factura cancelada exitosamente',
+      invoice: {
+        id: invoice.id,
+        sequential: invoice.sequential,
+        formattedNumber: `${invoice.establishmentCode}-${invoice.emissionPointCode}-${invoice.sequential}`,
+        ...cancellation,
+      },
+    };
   }
 
   /**

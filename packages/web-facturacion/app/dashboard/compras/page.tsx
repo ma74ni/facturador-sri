@@ -57,6 +57,7 @@ import { useToast } from '@/hooks/use-toast';
 import { apiErrorMessage } from '@/lib/hooks/use-platform-admin';
 import {
   useAssignExpenseAccount,
+  useAssignTaxSupport,
   useCreateReceivedDocument,
   useReceivedDocuments,
   useRetryFetch,
@@ -65,9 +66,10 @@ import {
 } from '@/lib/hooks/use-received-documents';
 import { useExpenseAccounts } from '@/lib/hooks/use-expense-accounts';
 import { usePagination } from '@/lib/hooks/use-pagination';
-import { RECEIVED_DOCUMENT_TYPES } from '@/lib/sri-catalogs';
+import { RECEIVED_DOCUMENT_TYPES, TAX_SUPPORT_CODES } from '@/lib/sri-catalogs';
 import { formatCurrency } from '@/lib/utils/formatters';
 import { cn } from '@/lib/utils';
+import { usePermissions } from '@/lib/hooks/use-company-users';
 
 const currentMonth = () => {
   const now = new Date();
@@ -123,24 +125,31 @@ function AccountCell({ document }: { document: ReceivedDocument }) {
 
 /** Compras de la empresa (módulo Compras): lista del mes, registro manual y cuentas de gasto. */
 export default function ComprasPage() {
+  const { canEdit } = usePermissions();
   const [month, setMonth] = useState(currentMonth);
   const [type, setType] = useState('');
   const [withoutAccount, setWithoutAccount] = useState(false);
   const [pendingOnly, setPendingOnly] = useState(false);
+  const [withoutTaxSupport, setWithoutTaxSupport] = useState(false);
   const [search, setSearch] = useState('');
-  // Al volver de importar (/dashboard/compras?mes=2026-10) se abre el mes importado.
+  // Al volver de importar o del reporte (/dashboard/compras?mes=2026-10&sinSustento=1) se abre
+  // ese mes con ese filtro.
   useEffect(() => {
-    const requested = new URLSearchParams(window.location.search).get('mes');
+    const params = new URLSearchParams(window.location.search);
+    const requested = params.get('mes');
     if (requested && /^\d{4}-(0[1-9]|1[0-2])$/.test(requested)) setMonth(requested);
+    if (params.get('sinSustento') === '1') setWithoutTaxSupport(true);
+    if (params.get('pendientes') === '1') setPendingOnly(true);
   }, []);
   const filters = useMemo(
     () => ({
       month,
       type,
       withoutAccount,
+      withoutTaxSupport,
       status: pendingOnly ? ('PENDING_FETCH' as const) : undefined,
     }),
-    [month, type, withoutAccount, pendingOnly],
+    [month, type, withoutAccount, withoutTaxSupport, pendingOnly],
   );
 
   const { data, isLoading, isFetching } = useReceivedDocuments(filters);
@@ -149,6 +158,7 @@ export default function ComprasPage() {
   const update = useUpdateReceivedDocument();
   const voidDocument = useVoidReceivedDocument();
   const assign = useAssignExpenseAccount();
+  const assignSupport = useAssignTaxSupport();
   const retry = useRetryFetch();
   const { toast } = useToast();
 
@@ -158,6 +168,7 @@ export default function ComprasPage() {
   const [voidReason, setVoidReason] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkAccount, setBulkAccount] = useState('');
+  const [bulkSupport, setBulkSupport] = useState('');
 
   const documents = useMemo(() => data?.documents ?? [], [data]);
   // La búsqueda filtra en el navegador lo que ya trajo el mes: es inmediata.
@@ -176,7 +187,7 @@ export default function ComprasPage() {
   const pagination = usePagination(
     filtered,
     15,
-    `${search}|${month}|${type}|${withoutAccount}|${pendingOnly}`,
+    `${search}|${month}|${type}|${withoutAccount}|${withoutTaxSupport}|${pendingOnly}`,
   );
 
   const selectable = filtered.filter((doc) => doc.status !== 'VOIDED');
@@ -241,8 +252,23 @@ export default function ComprasPage() {
     }
   };
 
+  const applySupport = async () => {
+    if (selected.size === 0 || !bulkSupport) return;
+    try {
+      await assignSupport.mutateAsync({
+        ids: [...selected],
+        taxSupportCode: bulkSupport === 'none' ? null : bulkSupport,
+      });
+      setSelected(new Set());
+      setBulkSupport('');
+    } catch {
+      // El hook ya mostró el error.
+    }
+  };
+
   const summary = data?.summary;
-  const activeFilters = (type ? 1 : 0) + (withoutAccount ? 1 : 0) + (pendingOnly ? 1 : 0);
+  const activeFilters =
+    (type ? 1 : 0) + (withoutAccount ? 1 : 0) + (withoutTaxSupport ? 1 : 0) + (pendingOnly ? 1 : 0);
 
   const downloadXml = async (doc: ReceivedDocument) => {
     try {
@@ -267,7 +293,7 @@ export default function ComprasPage() {
     const pending = doc.status === 'PENDING_FETCH';
     return (
       <div className="flex items-center justify-end gap-1">
-        {pending && daysSince(doc.issueDate) <= SRI_QUERY_MAX_DAYS && (
+        {canEdit && pending && daysSince(doc.issueDate) <= SRI_QUERY_MAX_DAYS && (
           <IconButton
             label="Traer del SRI otra vez"
             disabled={retry.isPending && retry.variables === doc.id}
@@ -278,7 +304,7 @@ export default function ComprasPage() {
             />
           </IconButton>
         )}
-        {!voided && (
+        {canEdit && !voided && (
           <IconButton
             label={pending ? 'Completar a mano' : 'Editar compra'}
             onClick={() => openEdit(doc)}
@@ -295,7 +321,7 @@ export default function ComprasPage() {
                 Descargar XML
               </MenuItem>
             )}
-            {!voided && (
+            {canEdit && !voided && (
               <MenuItem
                 tone="destructive"
                 onSelect={() => {
@@ -314,7 +340,7 @@ export default function ComprasPage() {
   };
 
   const selectBox = (doc: ReceivedDocument) =>
-    doc.status === 'VOIDED' ? null : (
+    !canEdit || doc.status === 'VOIDED' ? null : (
       <input
         type="checkbox"
         className="h-4 w-4 accent-primary"
@@ -363,18 +389,20 @@ export default function ComprasPage() {
             Lo que te facturaron tus proveedores, para tus reportes al SRI
           </p>
         </div>
-        <div className="flex flex-col gap-2 sm:flex-row">
-          <Button variant="outlined" asChild className="w-full sm:w-auto">
-            <Link href="/dashboard/compras/importar">
-              <FileUp />
-              Importar del SRI
-            </Link>
-          </Button>
-          <Button onClick={openCreate} className="w-full sm:w-auto">
-            <Plus />
-            Registrar compra
-          </Button>
-        </div>
+        {canEdit && (
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <Button variant="outlined" asChild className="w-full sm:w-auto">
+              <Link href="/dashboard/compras/importar">
+                <FileUp />
+                Importar del SRI
+              </Link>
+            </Button>
+            <Button onClick={openCreate} className="w-full sm:w-auto">
+              <Plus />
+              Registrar compra
+            </Button>
+          </div>
+        )}
       </div>
 
       <div
@@ -443,6 +471,7 @@ export default function ComprasPage() {
             onClear={() => {
               setType('');
               setWithoutAccount(false);
+              setWithoutTaxSupport(false);
               setPendingOnly(false);
             }}
           >
@@ -478,41 +507,73 @@ export default function ComprasPage() {
               />
               Solo sin cuenta
             </label>
+            <label className="flex items-center gap-2 self-end pb-2 text-body-md text-on-surface">
+              <input
+                type="checkbox"
+                className="h-4 w-4 accent-primary"
+                checked={withoutTaxSupport}
+                onChange={(e) => setWithoutTaxSupport(e.target.checked)}
+              />
+              Solo con IVA sin sustento
+            </label>
           </FilterBar>
 
           {selected.size > 0 && (
             <div
               role="region"
               aria-label="Acciones sobre las compras seleccionadas"
-              className="flex flex-col gap-3 rounded-lg bg-secondary-container p-3 text-on-secondary-container sm:flex-row sm:items-center"
+              className="flex flex-col gap-3 rounded-lg bg-secondary-container p-3 text-on-secondary-container lg:flex-row lg:flex-wrap lg:items-center"
             >
               <span className="text-label-lg">
                 {selected.size === 1
                   ? '1 compra seleccionada'
                   : `${selected.size} compras seleccionadas`}
               </span>
-              <NativeSelect
-                aria-label="Cuenta de gasto para las seleccionadas"
-                value={bulkAccount}
-                className="sm:w-72"
-                onChange={(e) => setBulkAccount(e.target.value)}
-              >
-                <option value="">Elige la cuenta…</option>
-                {accounts.map((account) => (
-                  <option key={account.id} value={account.id}>
-                    {account.code ? `${account.code} · ${account.name}` : account.name}
-                  </option>
-                ))}
-                <option value="none">Quitar la cuenta</option>
-              </NativeSelect>
-              <div className="flex gap-2 sm:ml-auto">
-                <Button variant="outlined" onClick={() => setSelected(new Set())}>
-                  Cancelar
-                </Button>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <NativeSelect
+                  aria-label="Cuenta de gasto para las seleccionadas"
+                  value={bulkAccount}
+                  className="sm:w-64"
+                  onChange={(e) => setBulkAccount(e.target.value)}
+                >
+                  <option value="">Elige la cuenta…</option>
+                  {accounts.map((account) => (
+                    <option key={account.id} value={account.id}>
+                      {account.code ? `${account.code} · ${account.name}` : account.name}
+                    </option>
+                  ))}
+                  <option value="none">Quitar la cuenta</option>
+                </NativeSelect>
                 <Button onClick={applyBulk} disabled={!bulkAccount || assign.isPending}>
                   {assign.isPending ? 'Asignando…' : 'Asignar cuenta'}
                 </Button>
               </div>
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <NativeSelect
+                  aria-label="Sustento tributario para las seleccionadas"
+                  value={bulkSupport}
+                  className="sm:w-64"
+                  onChange={(e) => setBulkSupport(e.target.value)}
+                >
+                  <option value="">Elige el sustento…</option>
+                  {Object.entries(TAX_SUPPORT_CODES).map(([code, label]) => (
+                    <option key={code} value={code}>
+                      {code} · {label}
+                    </option>
+                  ))}
+                  <option value="none">Quitar el sustento</option>
+                </NativeSelect>
+                <Button onClick={applySupport} disabled={!bulkSupport || assignSupport.isPending}>
+                  {assignSupport.isPending ? 'Asignando…' : 'Asignar sustento'}
+                </Button>
+              </div>
+              <Button
+                variant="outlined"
+                className="lg:ml-auto"
+                onClick={() => setSelected(new Set())}
+              >
+                Cancelar
+              </Button>
             </div>
           )}
 
@@ -533,10 +594,12 @@ export default function ComprasPage() {
                   : 'Ninguna compra coincide con los filtros.'}
               </p>
               {documents.length === 0 && !activeFilters ? (
-                <Button onClick={openCreate}>
-                  <Plus />
-                  Registrar compra
-                </Button>
+                canEdit && (
+                  <Button onClick={openCreate}>
+                    <Plus />
+                    Registrar compra
+                  </Button>
+                )
               ) : (
                 <Button
                   variant="outlined"
@@ -544,6 +607,7 @@ export default function ComprasPage() {
                     setSearch('');
                     setType('');
                     setWithoutAccount(false);
+                    setWithoutTaxSupport(false);
                     setPendingOnly(false);
                   }}
                 >
@@ -596,7 +660,7 @@ export default function ComprasPage() {
                   <TableHeader>
                     <TableRow>
                       <TableHead className="w-10">
-                        {pageSelectable.length > 0 && (
+                        {canEdit && pageSelectable.length > 0 && (
                           <input
                             type="checkbox"
                             className="h-4 w-4 accent-primary"

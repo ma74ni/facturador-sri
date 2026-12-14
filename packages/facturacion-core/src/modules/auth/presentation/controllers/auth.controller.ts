@@ -21,12 +21,10 @@ import {
   SESSION_HEADER,
   setRefreshCookie,
 } from '../../infrastructure/session-cookie';
-import { RegisterDto } from '../../application/dto/register.dto';
 import { RegisterCompanyDto } from '../../application/dto/register-company.dto';
 import { LoginDto } from '../../application/dto/login.dto';
 import { ForgotPasswordDto, ResetPasswordDto } from '../../application/dto/password-reset.dto';
 import { JwtAuthGuard } from '../../infrastructure/guards/jwt-auth.guard';
-import { AdminGuard } from '../../infrastructure/guards/admin.guard';
 import {
   AuthenticatedUser,
   CurrentUser,
@@ -58,15 +56,6 @@ export class AuthController {
   @ApiOperation({ summary: 'Registrar nueva empresa con usuario administrador' })
   async register(@Body() dto: RegisterCompanyDto) {
     return this.authService.register(dto);
-  }
-
-  @Post('register-user')
-  @SkipThrottle()
-  @UseGuards(JwtAuthGuard, AdminGuard)
-  @ApiBearerAuth()
-  @ApiOperation({ summary: 'Registrar un usuario en la empresa del administrador' })
-  async registerUser(@Body() dto: RegisterDto, @CurrentUser() user: AuthenticatedUser) {
-    return this.authService.registerUser(dto, user.userId);
   }
 
   @Post('login')

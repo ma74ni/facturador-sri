@@ -72,11 +72,20 @@ import {
 import { formatCurrency } from '@/lib/utils/formatters';
 import { SriStatusBadge } from '@/components/shared/sri-status-badge';
 import { PlanLimitBanner } from '@/components/plans/plan-limit-banner';
+import { usePermissions } from '@/lib/hooks/use-company-users';
 
 type InvoiceSort = 'recent' | 'oldest' | 'amountDesc' | 'amountAsc';
 
 // Los que acepta POST /invoices/:id/cancel: nunca llegaron a autorizarse.
 const CANCELLABLE_STATUSES: Invoice['status'][] = ['DRAFT', 'PENDING', 'ERROR', 'REJECTED'];
+
+// Con error también: se reenvía la misma factura y, si el SRI ya la tenía, solo se consulta.
+const SENDABLE_STATUSES: Invoice['status'][] = ['PENDING', 'SENT', 'ERROR'];
+
+/** Número completo (002-020-000000153), como sale en el comprobante. */
+function invoiceNumber(invoice: Invoice): string {
+  return `${invoice.establishmentCode}-${invoice.emissionPointCode}-${invoice.sequential}`;
+}
 
 // Resultado de "Enviar al SRI". SENT = recibida sin respuesta: se vuelve a consultar con el mismo botón.
 function sriResultToast(result: Awaited<ReturnType<typeof invoicesApi.sendToSri>>) {
@@ -95,6 +104,7 @@ function sriResultToast(result: Awaited<ReturnType<typeof invoicesApi.sendToSri>
 }
 
 export default function FacturasPage() {
+  const { canEdit } = usePermissions();
   const { toast } = useToast();
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -316,9 +326,9 @@ export default function FacturasPage() {
 
   const filteredFacturas = facturas
     .filter((factura) => {
-      const searchLower = searchTerm.toLowerCase();
+      const searchLower = searchTerm.trim().toLowerCase();
       const matchesSearch =
-        factura.sequential.toLowerCase().includes(searchLower) ||
+        invoiceNumber(factura).includes(searchLower) ||
         factura.customerName.toLowerCase().includes(searchLower) ||
         factura.customerIdentification.includes(searchLower);
 
@@ -361,15 +371,19 @@ export default function FacturasPage() {
    * Compartidas entre la card mobile y la tabla.
    */
   const renderActions = (factura: Invoice) => {
-    const numero = `${factura.establishmentCode}-${factura.emissionPointCode}-${factura.sequential}`;
-    const canSend = factura.status === 'PENDING' || factura.status === 'SENT';
+    const numero = invoiceNumber(factura);
+    const canSend = SENDABLE_STATUSES.includes(factura.status);
     const authorized = factura.status === 'AUTHORIZED';
     const showHistory = () => setHistoryFor({ id: factura.id, number: numero });
     const historyIsPrimary = !canSend && !authorized;
     return (
       <>
         {canSend && (
-          <IconButton label="Enviar al SRI" tone="primary" onClick={() => handleSendToSri(factura.id)}>
+          <IconButton
+            label="Enviar al SRI"
+            tone="primary"
+            onClick={() => handleSendToSri(factura.id)}
+          >
             <Send />
           </IconButton>
         )}
@@ -382,7 +396,7 @@ export default function FacturasPage() {
             <Download />
           </IconButton>
         )}
-        {/* Rechazada, con error o en borrador: lo primero es saber qué pasó. */}
+        {/* Rechazada o en borrador: lo primero es saber qué pasó. */}
         {historyIsPrimary && (
           <IconButton label="Ver historial" onClick={showHistory}>
             <History />
@@ -446,10 +460,12 @@ export default function FacturasPage() {
             Gestiona y emite facturas electrónicas
           </p>
         </div>
-        <Button onClick={() => setInvoiceDialogOpen(true)} className="w-full sm:w-auto">
-          <Plus className="mr-2 h-4 w-4" />
-          Nueva Factura
-        </Button>
+        {canEdit && (
+          <Button onClick={() => setInvoiceDialogOpen(true)} className="w-full sm:w-auto">
+            <Plus className="mr-2 h-4 w-4" />
+            Nueva Factura
+          </Button>
+        )}
       </div>
 
       {/* Stats */}
@@ -671,7 +687,10 @@ export default function FacturasPage() {
                         {/* Nombres largos: se parten en líneas (máx. 2), nunca empujan la tabla. */}
                         <TableCell className="whitespace-normal min-w-[10rem] max-w-[18rem]">
                           <div className="flex flex-col gap-1">
-                            <span className="text-sm break-words line-clamp-2" title={factura.customerName}>
+                            <span
+                              className="text-sm break-words line-clamp-2"
+                              title={factura.customerName}
+                            >
                               {factura.customerName}
                             </span>
                             {/* RUC/CI debajo del nombre cuando no hay columna RUC/CI */}

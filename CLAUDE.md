@@ -120,6 +120,7 @@ npx tsx scripts/verify-user-email.ts <userId>
 - `establishments` - Tax establishments (puntos de emisión)
 - `invoices` - Invoice lifecycle (generation, signing, SRI submission, email)
 - `credit-notes` - Credit note management
+- `purchases` - Compras module (product module `compras`): suppliers, expense accounts, received documents (manual, by SRI access key, or imported from the SRI "comprobantes recibidos" listing) and the form 104 purchases report. Plan and decisions in `docs/compras/` (local, not in git)
 
 **API Structure:**
 - Base URL: `http://localhost:3000/api/v1`
@@ -132,7 +133,7 @@ npx tsx scripts/verify-user-email.ts <userId>
 - Schema: `public` (default PostgreSQL schema)
 - Multi-tenant via `companyId` foreign keys
 - Main models: User, Company, Customer, Product, Establishment, EmissionPoint, Invoice, InvoiceItem, CreditNote
-- Enums: Role (ADMIN, MANAGER, USER, VIEWER), SRIEnvironment (TEST, PRODUCTION), SRIStatus (PENDING, SENT, AUTHORIZED, REJECTED, ERROR)
+- Enums: Role (ADMIN = Administrador, USER/MANAGER = Usuario, VIEWER = Contador, read-only), SRIEnvironment (TEST, PRODUCTION), SRIStatus (PENDING, SENT, AUTHORIZED, REJECTED, ERROR)
 - Email verification: Users must verify email before creating customers/invoices (emailVerified field)
 
 ### Design system (packages/ui)
@@ -221,8 +222,11 @@ The system is multi-tenant at the Company level:
 
 ### Authentication Guards
 - `@UseGuards(JwtAuthGuard)` on protected routes
-- `@CurrentUser() user: AuthenticatedUser` (`modules/auth/infrastructure/decorators/current-user.decorator.ts`) gives `userId`, `email` and `companyId`, loaded fresh by `JwtStrategy` on every request. Pass `user.companyId` to services; never read the company from the body, query or params, and don't re-query the user in controllers.
+- `@CurrentUser() user: AuthenticatedUser` (`modules/auth/infrastructure/decorators/current-user.decorator.ts`) gives `userId`, `email`, `companyId` and `role`, loaded fresh by `JwtStrategy` on every request. Pass `user.companyId` to services; never read the company from the body, query or params, and don't re-query the user in controllers.
 - Other guards: `EmailVerifiedGuard`, `AdminGuard` (company admin), `PlatformAdminGuard`, `RequireModuleGuard` + `@RequireModule(...)`
+- **Roles:** the accountant (`VIEWER`) is read-only everywhere: the global `ReadOnlyRoleInterceptor` (`modules/auth/infrastructure/interceptors/`) rejects any POST/PUT/PATCH/DELETE from that role with 403, so a read-only POST (for example `received-documents/lookup`) is also blocked; no URL exceptions. Company setup (`PUT companies/me`, certificate, logo, Mailjet, establishments and emission points) and `/company-users` need `AdminGuard`. In the web, `usePermissions()` (`lib/hooks/use-company-users.ts`) gives `isAdmin`/`isAccountant`/`canEdit`: hide actions with `canEdit`, but the backend is the real check.
+- **Company users:** `/company-users` (admin) invites by email with a role; the invitee sets their own password through `/reset-password?token=…&invitacion=1` (7-day link, only its hash stored), which also verifies the email. Users are deactivated, never deleted. `VIEWER` doesn't count toward the plan's user limit; at most 10 pending invitations per company.
+- **Per-company rate limits:** `CompanyThrottlerGuard` (`modules/purchases/presentation/guards/`) + `@Throttle(...)` limits by `companyId` instead of IP; used for SRI queries, listing imports and invitations. `@Throttle` does nothing unless a throttler guard runs on the route.
 
 ### Database Queries
 - Use Prisma Client via injected `PrismaService`
@@ -260,6 +264,7 @@ Backend (packages/facturacion-core/.env, template in `/.env-example`):
 - `DIGITAL_SIGNATURE_SERVICE_URL` - External Java signing service URL
 - `SRI_WS_RECEPTION_URL_TEST`, `SRI_WS_RECEPTION_URL_PROD` - SRI reception endpoints
 - `SRI_WS_AUTHORIZATION_URL_TEST`, `SRI_WS_AUTHORIZATION_URL_PROD` - SRI authorization endpoints
+- `SRI_QUERY_AUTHORIZATION_URL` - SRI production authorization endpoint used only to fetch received invoices (Compras), so staging can query without being able to issue. Value: `https://cel.sri.gob.ec/comprobantes-electronicos-ws/AutorizacionComprobantesOffline?wsdl`. That service only returns documents up to ~72 days old, its servers don't always agree and it often answers with an HTML 302 or resets the connection: the client retries, and the app treats 60 days as the safe limit (`SRI_QUERY_MAX_DAYS`)
 
 Frontend (packages/web-facturacion/.env.local):
 - `NEXT_PUBLIC_API_URL` - Backend API URL (http://localhost:3000/api/v1)
