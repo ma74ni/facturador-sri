@@ -1,7 +1,11 @@
-import { IsIn, IsString, IsNumber, IsOptional, Min } from 'class-validator';
+import { IsIn, IsString, IsNumber, IsOptional, MaxLength, Min } from 'class-validator';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 
 import { ACTIVE_IVA_CODES } from '../../../tax-codes/domain/iva-rate.catalog';
+import {
+  PRODUCT_CODE_LENGTH_MESSAGE,
+  PRODUCT_CODE_MAX_LENGTH,
+} from '../../../products/domain/product-code';
 
 export class CreditNoteItemDto {
   @ApiPropertyOptional({
@@ -17,6 +21,7 @@ export class CreditNoteItemDto {
     example: 'PROD-001',
   })
   @IsString()
+  @MaxLength(PRODUCT_CODE_MAX_LENGTH, { message: PRODUCT_CODE_LENGTH_MESSAGE })
   mainCode: string;
 
   @ApiProperty({
@@ -36,7 +41,7 @@ export class CreditNoteItemDto {
 
   @ApiProperty({
     description: 'Precio unitario',
-    example: 850.50,
+    example: 850.5,
   })
   @IsNumber()
   @Min(0)
@@ -44,7 +49,7 @@ export class CreditNoteItemDto {
 
   @ApiPropertyOptional({
     description: 'Descuento',
-    example: 50.00,
+    example: 50.0,
     default: 0,
   })
   @IsOptional()

@@ -1,5 +1,8 @@
 import apiClient from './client';
 
+/** Máximo del SRI para el código de un producto; la API exige el mismo. */
+export const PRODUCT_CODE_MAX_LENGTH = 25;
+
 export interface Product {
   id: string;
   mainCode: string;
