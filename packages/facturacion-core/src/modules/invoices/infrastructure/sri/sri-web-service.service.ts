@@ -2,7 +2,14 @@ import { Injectable, InternalServerErrorException, Logger } from '@nestjs/common
 import * as soap from 'soap';
 import { DOMParser } from '@xmldom/xmldom';
 import { R2StorageService } from '../../../../shared/storage/r2-storage.service';
-import { classifyAuthorizationState, isAlreadyReceived } from './sri-authorization-state';
+import { classifyAuthorizationState, isAlreadyReceived, SRI_HAS_NO_RECORD } from './sri-authorization-state';
+
+/**
+ * Sin límite, una caída del SRI dejaba cada envío colgado varios minutos: quien
+ * llama se cansaba antes y volvía a enviar mientras el primero seguía en curso.
+ */
+const SRI_TIMEOUT_MS = 20_000;
+const SOAP_CLIENT_OPTIONS = { disableCache: true, wsdl_options: { timeout: SRI_TIMEOUT_MS } };
 
 /** Un mensaje del SRI (recepción o autorización): motivo de un rechazo o una advertencia. */
 export interface SriMessage {
@@ -76,9 +83,7 @@ export class SriWebServiceService {
         this.logger.log(`📤 Intento ${attempt}/${maxRetries} - Enviando comprobante al SRI (clave: ${claveAcceso})`);
 
         // Crear cliente SOAP
-        const client = await soap.createClientAsync(url, {
-          disableCache: true,
-        });
+        const client = await soap.createClientAsync(url, SOAP_CLIENT_OPTIONS);
 
         // Preparar el XML en Base64
         const xmlBase64 = Buffer.from(xmlContent, 'utf-8').toString('base64');
@@ -89,7 +94,7 @@ export class SriWebServiceService {
         };
 
         // Llamar al método validarComprobante
-        const [result] = await client.validarComprobanteAsync(args);
+        const [result] = await client.validarComprobanteAsync(args, { timeout: SRI_TIMEOUT_MS });
 
         // Procesar respuesta
         const respuesta = result.RespuestaRecepcionComprobante;
@@ -193,9 +198,7 @@ export class SriWebServiceService {
         this.logger.log(`🔍 Intento ${attempt}/${maxRetries} - Consultando autorización (clave: ${accessKey})`);
 
         // Crear cliente SOAP
-        const client = await soap.createClientAsync(url, {
-          disableCache: true,
-        });
+        const client = await soap.createClientAsync(url, SOAP_CLIENT_OPTIONS);
 
         // Preparar request
         const args = {
@@ -203,14 +206,14 @@ export class SriWebServiceService {
         };
 
         // Llamar al método autorizacionComprobante
-        const [result] = await client.autorizacionComprobanteAsync(args);
+        const [result] = await client.autorizacionComprobanteAsync(args, { timeout: SRI_TIMEOUT_MS });
 
         // Procesar respuesta
         const autorizaciones = result.RespuestaAutorizacionComprobante?.autorizaciones?.autorizacion;
 
         if (!autorizaciones || autorizaciones.length === 0) {
           return {
-            estado: 'NO_AUTORIZADA',
+            estado: SRI_HAS_NO_RECORD,
             ambiente: environment,
             mensajes: [],
           };
@@ -278,6 +281,8 @@ export class SriWebServiceService {
     errors?: string[];
   }> {
     const errors: string[] = [];
+    // Desde que el SRI lo recibe, un fallo al consultar ya no es un error de envío.
+    let received = false;
 
     try {
       // 1. Descargar XML desde R2
@@ -307,6 +312,8 @@ export class SriWebServiceService {
           errors,
         };
       }
+
+      received = true;
 
       // 4. Esperar y consultar autorización (con reintentos)
       this.logger.log(`⏳ Consultando autorización (máximo ${maxRetries} intentos)...`);
@@ -361,8 +368,9 @@ export class SriWebServiceService {
     } catch (error) {
       errors.push(error.message);
       return {
-        sent: false,
+        sent: received,
         authorized: false,
+        ...(received ? { pending: true } : {}),
         errors,
       };
     }

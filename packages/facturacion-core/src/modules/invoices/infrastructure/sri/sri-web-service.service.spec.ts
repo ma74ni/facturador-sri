@@ -74,6 +74,15 @@ describe('SriWebServiceService.sendAndAuthorize', () => {
     expect(result).toMatchObject({ sent: true, authorized: true, authorizationNumber: accessKey });
   });
 
+  it('si el SRI lo recibió y falla la consulta, queda pendiente y no como error de envío', async () => {
+    const { service, check } = setup({ success: true, estado: 'RECIBIDA' }, []);
+    check.mockRejectedValueOnce(new Error('connect ETIMEDOUT'));
+
+    const result = await service.sendAndAuthorize('xml/path', 'TEST', 3, 0);
+
+    expect(result).toMatchObject({ sent: true, authorized: false, pending: true });
+  });
+
   it('una devolución por otro motivo sigue siendo un error de envío', async () => {
     const { service, check } = setup(
       { success: false, estado: 'DEVUELTA', mensaje: 'ARCHIVO NO CUMPLE ESTRUCTURA XML' },

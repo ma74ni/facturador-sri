@@ -1,5 +1,8 @@
 export type SriAuthorizationVerdict = 'AUTHORIZED' | 'REJECTED' | 'PENDING';
 
+/** Estado que devuelve `checkAuthorization` cuando el SRI no tiene ese comprobante. */
+export const SRI_HAS_NO_RECORD = 'NO_AUTORIZADA';
+
 /**
  * Traduce el `estado` de autorizacionComprobante. El SRI responde
  * "NO AUTORIZADO" con espacio; cualquier otro valor ("EN PROCESO", sin
