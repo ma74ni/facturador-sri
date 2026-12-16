@@ -11,7 +11,23 @@ export interface NumberInputProps
   allowDecimals?: boolean;
   min?: number;
   max?: number;
+  /** Máximo de decimales que se pueden escribir. */
   decimalPlaces?: number;
+  /**
+   * Decimales que se muestran al salir del campo: los ceros sobrantes hasta
+   * `decimalPlaces` se quitan (1.300000 se ve 1.30). Por defecto, `decimalPlaces`.
+   */
+  minDecimalPlaces?: number;
+}
+
+/** El número con `max` decimales, sin los ceros finales que pasen de `min`. */
+function formatDecimals(value: number, max: number, min: number): string {
+  const fixed = value.toFixed(max);
+  if (min >= max) return fixed;
+  const [integer, decimals] = fixed.split('.');
+  let kept = decimals;
+  while (kept.length > min && kept.endsWith('0')) kept = kept.slice(0, -1);
+  return kept ? `${integer}.${kept}` : integer;
 }
 
 const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
@@ -24,6 +40,7 @@ const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
       min,
       max,
       decimalPlaces = 2,
+      minDecimalPlaces,
       onFocus,
       onBlur,
       onKeyDown,
@@ -31,6 +48,7 @@ const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
     },
     ref,
   ) => {
+    const shownDecimals = Math.min(minDecimalPlaces ?? decimalPlaces, decimalPlaces);
     const [internalValue, setInternalValue] = React.useState<string>(value.toString());
 
     // Sincronizar el valor interno cuando cambia el valor externo
@@ -99,7 +117,7 @@ const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
     const handleBlur = (e: React.FocusEvent<HTMLInputElement>) => {
       // Al perder el foco, formatear el número correctamente
       if (internalValue === '' || internalValue === '-') {
-        setInternalValue(allowDecimals ? (0).toFixed(decimalPlaces) : '0');
+        setInternalValue(allowDecimals ? formatDecimals(0, decimalPlaces, shownDecimals) : '0');
         onChange(0);
       } else {
         const numValue = parseFloat(internalValue);
@@ -116,7 +134,7 @@ const NumberInput = React.forwardRef<HTMLInputElement, NumberInputProps>(
 
           // Formatear según si permite decimales
           const formatted = allowDecimals
-            ? finalValue.toFixed(decimalPlaces)
+            ? formatDecimals(finalValue, decimalPlaces, shownDecimals)
             : finalValue.toString();
 
           setInternalValue(formatted);
