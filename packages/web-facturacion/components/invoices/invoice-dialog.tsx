@@ -71,6 +71,13 @@ import { CertificateRequiredDialog } from '@/components/shared/certificate-requi
 
 import { formatCurrency } from '@/lib/utils/formatters';
 
+import {
+  calculateLine,
+  priceWithVat,
+  priceWithoutVat,
+  UNIT_PRICE_DECIMALS,
+} from '@/lib/utils/invoice-line-math';
+
 import { useAuth } from '@/lib/context/auth-context';
 
 import { chargesVat, rimpeLegendFor, VAT_FILING_PERIOD_LABELS } from '@/lib/api/company';
@@ -86,7 +93,10 @@ interface InvoiceDialogProps {
 
 interface InvoiceItemWithCalc extends InvoiceItemDto {
   taxPercentageCode?: string;
+  /** cantidad × precio, antes del descuento. */
   subtotal: number;
+  /** Base imponible de la línea, redondeada como la emite la API. */
+  taxBase: number;
   taxValue: number;
   total: number;
 }
@@ -176,35 +186,28 @@ export function InvoiceDialog({
     }
   }, [open]);
 
-  const calculateItemTotals = (
-    unitPrice: number,
-    qty: number,
-    disc: number,
-    taxCode: string,
-  ): { subtotal: number; taxValue: number; total: number } => {
-    const subtotal = unitPrice * qty;
-    const subtotalAfterDiscount = subtotal - disc;
-    const taxPercentage = getTaxPercentage(taxCodesData?.taxCodes || [], taxCode);
-    const taxValue = subtotalAfterDiscount * (taxPercentage / 100);
-    const total = subtotalAfterDiscount + taxValue;
+  const ivaPercentageOf = (item: Pick<InvoiceItemWithCalc, 'taxPercentageCode'>): number =>
+    getTaxPercentage(taxCodesData?.taxCodes || [], item.taxPercentageCode ?? '');
 
+  /**
+   * La línea con sus totales recalculados (al agregarla o al editar cantidad, precio o
+   * descuento). Mismo redondeo que la API, así el total que se ve es el que se emite.
+   */
+  const withTotals = (item: InvoiceItemWithCalc): InvoiceItemWithCalc => {
+    const amounts = calculateLine({
+      quantity: item.quantity,
+      unitPrice: item.unitPrice,
+      discount: item.discount ?? 0,
+      ivaPercentage: ivaPercentageOf(item),
+    });
     return {
-      subtotal: Number(subtotal.toFixed(2)),
-      taxValue: Number(taxValue.toFixed(2)),
-      total: Number(total.toFixed(2)),
+      ...item,
+      subtotal: amounts.gross,
+      taxBase: amounts.taxBase,
+      taxValue: amounts.ivaValue,
+      total: amounts.total,
     };
   };
-
-  /** La línea con sus totales recalculados (al agregarla o al editar cantidad o descuento). */
-  const withTotals = (item: InvoiceItemWithCalc): InvoiceItemWithCalc => ({
-    ...item,
-    ...calculateItemTotals(
-      item.unitPrice,
-      item.quantity,
-      item.discount ?? 0,
-      item.taxPercentageCode ?? '',
-    ),
-  });
 
   /**
    * Elegir un producto lo agrega con cantidad 1; si ya está en la factura, suma uno a su cantidad.
@@ -241,6 +244,7 @@ export function InvoiceDialog({
           productId: product.id,
           taxPercentageCode,
           subtotal: 0,
+          taxBase: 0,
           taxValue: 0,
           total: 0,
         }),
@@ -255,14 +259,25 @@ export function InvoiceDialog({
     if (product) addProduct(product);
   };
 
+  // El precio editado vale solo para esta factura: el producto del catálogo no cambia.
   const updateItem = (
     index: number,
-    patch: Partial<Pick<InvoiceItemWithCalc, 'quantity' | 'discount'>>,
+    patch: Partial<Pick<InvoiceItemWithCalc, 'quantity' | 'discount' | 'unitPrice'>>,
   ) => {
     setItems((current) =>
       current.map((item, i) => (i === index ? withTotals({ ...item, ...patch }) : item)),
     );
     setErrors((current) => ({ ...current, items: '' }));
+  };
+
+  /** Precio con IVA escrito por el usuario: se guarda la base sin IVA, con 6 decimales. */
+  const updatePriceWithVat = (index: number, value: number) => {
+    const ivaPercentage = ivaPercentageOf(items[index]);
+    // El campo avisa al perder el foco aunque no se haya editado. Si el precio con IVA
+    // es el mismo, la base se deja como está: una base escrita a mano (1.31) no debe
+    // volverse 1.313043 solo por pasar por este campo.
+    if (value === priceWithVat(items[index].unitPrice, ivaPercentage)) return;
+    updateItem(index, { unitPrice: priceWithoutVat(value, ivaPercentage) });
   };
 
   const handleRemoveItem = (index: number) => {
@@ -282,7 +297,7 @@ export function InvoiceDialog({
         const code = item.taxPercentageCode ?? '';
         const group = groups.get(code) ?? { taxBase: 0, ivaValue: 0 };
         groups.set(code, {
-          taxBase: group.taxBase + item.subtotal - item.discount,
+          taxBase: group.taxBase + item.taxBase,
           ivaValue: group.ivaValue + item.taxValue,
         });
         return groups;
@@ -350,7 +365,7 @@ export function InvoiceDialog({
         emissionPointId: selectedEmissionPoint,
         items: items.map(
           // La tarifa de cada línea viaja al backend; los totales los recalcula él.
-          ({ subtotal, taxValue, total, ...item }) => item,
+          ({ subtotal, taxBase, taxValue, total, ...item }) => item,
         ),
         paymentMethod,
         metadata: {
@@ -562,7 +577,7 @@ export function InvoiceDialog({
                 label="Agregar producto"
                 htmlFor="product"
                 error={errors.items}
-                hint="Elige un producto para agregarlo. La cantidad y el descuento se cambian en la tabla."
+                hint="Elige un producto para agregarlo. La cantidad, el precio y el descuento se cambian en la tabla; el precio que cambies vale solo para esta factura."
                 className="mb-4"
               >
                 <SearchableSelect
@@ -597,9 +612,6 @@ export function InvoiceDialog({
                             <h4 className="font-semibold text-on-surface mb-1 truncate">
                               {item.description}
                             </h4>
-                            <p className="text-sm text-on-surface-variant">
-                              {formatCurrency(item.unitPrice)} c/u
-                            </p>
                           </div>
                           <IconButton
                             label="Quitar producto"
@@ -612,6 +624,27 @@ export function InvoiceDialog({
                         </div>
 
                         <div className="mb-3 grid grid-cols-2 gap-2">
+                          <FormField label="P. unit. sin IVA" htmlFor={`price-m-${index}`}>
+                            <NumberInput
+                              id={`price-m-${index}`}
+                              value={item.unitPrice}
+                              onChange={(value) => updateItem(index, { unitPrice: value })}
+                              allowDecimals
+                              decimalPlaces={UNIT_PRICE_DECIMALS}
+                              minDecimalPlaces={2}
+                              min={0}
+                            />
+                          </FormField>
+                          <FormField label="P. unit. con IVA" htmlFor={`price-vat-m-${index}`}>
+                            <NumberInput
+                              id={`price-vat-m-${index}`}
+                              value={priceWithVat(item.unitPrice, ivaPercentageOf(item))}
+                              onChange={(value) => updatePriceWithVat(index, value)}
+                              allowDecimals
+                              decimalPlaces={2}
+                              min={0}
+                            />
+                          </FormField>
                           <FormField label="Cantidad" htmlFor={`quantity-m-${index}`}>
                             <NumberInput
                               id={`quantity-m-${index}`}
@@ -665,7 +698,8 @@ export function InvoiceDialog({
                         <TableRow>
                           <TableHead>Producto</TableHead>
                           <TableHead className="text-right">Cantidad</TableHead>
-                          <TableHead className="text-right">P. Unit</TableHead>
+                          <TableHead className="text-right">P. unit. sin IVA</TableHead>
+                          <TableHead className="text-right">P. unit. con IVA</TableHead>
                           <TableHead className="text-right">Desc.</TableHead>
                           <TableHead className="text-right">Subtotal</TableHead>
                           <TableHead className="text-right">IVA</TableHead>
@@ -689,7 +723,27 @@ export function InvoiceDialog({
                               />
                             </TableCell>
                             <TableCell className="text-right">
-                              {formatCurrency(item.unitPrice)}
+                              <NumberInput
+                                aria-label={`Precio unitario sin IVA de ${item.description}`}
+                                value={item.unitPrice}
+                                onChange={(value) => updateItem(index, { unitPrice: value })}
+                                allowDecimals
+                                decimalPlaces={UNIT_PRICE_DECIMALS}
+                                minDecimalPlaces={2}
+                                min={0}
+                                className="ml-auto w-28 text-right"
+                              />
+                            </TableCell>
+                            <TableCell className="text-right">
+                              <NumberInput
+                                aria-label={`Precio unitario con IVA de ${item.description}`}
+                                value={priceWithVat(item.unitPrice, ivaPercentageOf(item))}
+                                onChange={(value) => updatePriceWithVat(index, value)}
+                                allowDecimals
+                                decimalPlaces={2}
+                                min={0}
+                                className="ml-auto w-24 text-right"
+                              />
                             </TableCell>
                             <TableCell className="text-right">
                               <NumberInput

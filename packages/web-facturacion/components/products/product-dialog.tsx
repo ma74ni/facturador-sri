@@ -38,6 +38,8 @@ import { useTaxCodes, getTaxLabel } from '@/lib/hooks/use-tax-codes';
 
 import { formatCurrency } from '@/lib/utils/formatters';
 
+import { UNIT_PRICE_DECIMALS } from '@/lib/utils/invoice-line-math';
+
 /** Producto en blanco; el IVA siempre es el impuesto 2 de la Tabla 16 del SRI. */
 function emptyProduct(taxPercentageCode: string): CreateProductDto {
   return {
@@ -235,7 +237,8 @@ export function ProductDialog({ open, onOpenChange, onSave, product }: ProductDi
                     }
                   }}
                   allowDecimals={true}
-                  decimalPlaces={2}
+                  decimalPlaces={UNIT_PRICE_DECIMALS}
+                  minDecimalPlaces={2}
                   min={0}
                   placeholder="Ej: 15.99"
                   aria-invalid={!!errors.unitPrice}
